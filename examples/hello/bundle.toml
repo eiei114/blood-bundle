@@ -1,0 +1,22 @@
+[app]
+id = "com.example.hello"
+name = "Hello"
+version = "0.1.0"
+entry = "hello.main"
+icon = "assets/icon.png"
+resources = ["assets/hello.txt"]
+
+[macos]
+minimum_version = "15.0"
+signing = "auto"
+notarize = false
+
+[linux]
+categories = ["Utility"]
+maintainer = "Example <example@example.com>"
+description = "A tiny Blood app bundled with blood-bundle"
+
+[windows]
+product = "Hello"
+company = "Example"
+description = "A tiny Blood app bundled with blood-bundle"

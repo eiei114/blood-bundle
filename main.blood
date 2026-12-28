@@ -1,0 +1,241 @@
+/// `blood-bundle` command line entry point.
+namespace blood_bundle
+
+pub const VERSION: str = "0.1.0"
+
+fn usage_text() -> str {
+    let s: str = "blood-bundle — package Blood desktop apps\n\n"
+    s.push("Usage:\n")
+    s.push("  blood-bundle build [OPTIONS] [bundle.toml]\n")
+    s.push("  blood-bundle verify [OPTIONS] <artifact>\n")
+    s.push("  blood-bundle doctor [--json]\n")
+    s.push("  blood-bundle init [--force] [DIR]\n")
+    s.push("  blood-bundle config [--json] [bundle.toml]\n")
+    s.push("  blood-bundle version | help\n\n")
+    s.push("Build options:\n")
+    s.push("  --config PATH          Config file (default: bundle.toml)\n")
+    s.push("  --project DIR          Project root (default: config's directory)\n")
+    s.push("  --target TARGET        macos-arm64 | macos-x64 | linux-x64 | linux-arm64 | windows-x64 | windows-arm64\n")
+    s.push("  --out DIR              Output directory (default: <project>/dist)\n")
+    s.push("  --format LIST          Comma-separated formats: app,dmg,zip,appimage,deb,tar,dir,iss,all\n")
+    s.push("  --binary PATH          Package an existing binary instead of running blood build\n")
+    s.push("  --blood PATH           Blood compiler to use (default: $$BLOOD or blood on PATH)\n")
+    s.push("  --entry SYMBOL         Override [app].entry\n")
+    s.push("  --icon PATH            Override [app].icon\n")
+    s.push("  --release | --dev      Build mode (default: release)\n")
+    s.push("  --symbols              Build with debug symbols\n")
+    s.push("  --sign MODE            auto | adhoc | identity | none\n")
+    s.push("  --identity ID          Code signing identity\n")
+    s.push("  --entitlements PATH    Entitlements plist for codesign\n")
+    s.push("  --notarize             Submit to Apple notarization (macOS)\n")
+    s.push("  --no-notarize          Disable notarization from config\n")
+    s.push("  --notary-profile NAME  notarytool keychain profile\n")
+    s.push("  --json                 Machine-readable output\n\n")
+    s.push("Verify options:\n")
+    s.push("  --json                 Machine-readable output\n")
+    s.push("  --require-signature    Fail when a macOS app is unsigned\n")
+    s.push("  --require-notarized    Fail when a macOS app is not notarized\n\n")
+    s.push("Run 'blood-bundle doctor' to check available host tools.\n")
+    s
+}
+
+fn report_fault(err: Fault) -> u8 needs { std.sys.Stdio } {
+    match err {
+        Fault.Usage { message } => {
+            say_err("blood-bundle: ${message}")
+            2u8
+        },
+        Fault.Config { message } => {
+            say_err("blood-bundle: config: ${message}")
+            1u8
+        },
+        Fault.Io { message } => {
+            say_err("blood-bundle: ${message}")
+            1u8
+        },
+        Fault.Command { message } => {
+            say_err("blood-bundle: ${message}")
+            1u8
+        },
+    }
+}
+
+fn cmd_version() -> u8 needs { std.sys.Stdio } {
+    say_line("blood-bundle ${VERSION}")
+    0u8
+}
+
+fn cmd_help() -> u8 needs { std.sys.Stdio } {
+    say(usage_text())
+    0u8
+}
+
+fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    let json = has_flag(args, "--json")
+    let uname_s = run("uname", ["-s"])
+    let uname_m = run("uname", ["-m"])
+    let os = uname_s.stdout.trim().clone()
+    let arch = uname_m.stdout.trim().clone()
+    let is_mac = os == "Darwin"
+    let is_linux = os == "Linux"
+
+    let required: Vec<str> = ["tar", "unzip", "ar"]
+    if is_mac {
+        required.push("sips")
+        required.push("iconutil")
+        required.push("plutil")
+        required.push("codesign")
+        required.push("hdiutil")
+        required.push("ditto")
+        required.push("security")
+    }
+    if is_linux {
+        required.push("gzip")
+    }
+    let optional: Vec<str> = ["zip", "dpkg-deb", "appimagetool", "patchelf", "xcrun", "gh"]
+    let missing_required: Vec<str> = []
+    for t in required {
+        if !tool_available(t) { missing_required.push(t.clone()) }
+    }
+    let missing_optional: Vec<str> = []
+    for t in optional {
+        if !tool_available(t) { missing_optional.push(t.clone()) }
+    }
+    let blood_bin = std.sys.Env.var("BLOOD") ?? "blood"
+    let blood_probe = run(blood_bin.clone(), ["--version"])
+    let blood_ok = blood_probe.ok
+    let blood_ver = if blood_ok { blood_probe.stdout.trim().clone() } else { "" }
+    if !blood_ok { missing_required.push("blood") }
+    let identities = if is_mac { run("security", ["find-identity", "-v", "-p", "codesigning"]).stdout.trim().clone() } else { "" }
+
+    let ok = missing_required.len() == 0u64
+    if json {
+        let out: str = "{\"ok\":${if ok { "true" } else { "false" }},\"os\":${json_string(os)},\"arch\":${json_string(arch)},\"blood\":${json_string(blood_ver)},\"missing_required\":["
+        let i: u64 = 0u64
+        for m in missing_required {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(m))
+            i += 1u64
+        }
+        out.push("],\"missing_optional\":[")
+        let j: u64 = 0u64
+        for m in missing_optional {
+            if j > 0u64 { out.push(",") }
+            out.push(json_string(m))
+            j += 1u64
+        }
+        out.push("]}")
+        say_line(out)
+    } else {
+        say_line("blood-bundle doctor")
+        say_line("  host: ${os} ${arch}")
+        if blood_ok { say_line("  blood: ${blood_ver} (${blood_bin})") } else { say_line("  blood: not runnable (${blood_bin})") }
+        if missing_required.len() == 0u64 {
+            say_line("  required tools: ok")
+        } else {
+            let s: str = "  required tools missing:"
+            for m in missing_required { s.push(" ${m}") }
+            say_line(s)
+        }
+        if missing_optional.len() > 0u64 {
+            let s: str = "  optional tools missing:"
+            for m in missing_optional { s.push(" ${m}") }
+            say_line(s)
+        }
+        if is_mac {
+            if identities.len() > 0u64 {
+                say_line("  signing identities:")
+                for line in identities.lines() {
+                    if line.trim().len() > 0u64 { say_line("    ${line.trim()}") }
+                }
+            } else {
+                say_line("  signing identities: none (ad-hoc signing only)")
+            }
+            if tool_available("xcrun") { say_line("  notarization: xcrun available (use 'xcrun notarytool store-credentials' once)") }
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    let force = has_flag(args, "--force")
+    let dir = match first_positional(args) {
+        .Some(v) => v,
+        .None => ".",
+    }
+    if !ensure_dir(dir) { fail Fault.Io { message: "cannot create directory: ${dir}" } }
+    let config_path = std.path.join(dir, "bundle.toml")
+    if file_exists(config_path) && !force {
+        fail Fault.Usage { message: "bundle.toml already exists at ${config_path} (use --force to overwrite)" }
+    }
+    let pkg_name = package_field(dir, "name") ?? ""
+    if pkg_name.len() == 0u64 {
+        fail Fault.Config { message: "no package.blood with a name found in ${dir}; run init inside a Blood project" }
+    }
+    let pkg_version = package_field(dir, "version") ?? "0.1.0"
+    let pkg_entry = package_field(dir, "entry") ?? fail Fault.Config { message: "package.blood has no entry field" }
+    let safe = sanitize_binary_name(pkg_name)
+    let id = "com.example.${safe}"
+    let text = "# blood-bundle configuration\n[app]\nid = \"${id}\"\nname = \"${pkg_name}\"\nversion = \"${pkg_version}\"\nentry = \"${pkg_entry}\"\n# icon = \"assets/icon.png\"\n# resources = [\"assets\"]\n\n[macos]\nminimum_version = \"15.0\"\nsigning = \"auto\"\nnotarize = false\n\n[linux]\ncategories = [\"Utility\"]\n"
+    if !write_text_file(config_path, text) {
+        fail Fault.Io { message: "cannot write ${config_path}" }
+    }
+    say_line("created ${config_path}")
+    0u8
+}
+
+fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Fault } {
+    let json = has_flag(args, "--json")
+    let path = match first_positional(args) {
+        .Some(v) => v,
+        .None => "bundle.toml",
+    }
+    let cfg = load_config(path)?
+    if json {
+        let out: str = "{\"id\":${json_string(cfg.id)},\"name\":${json_string(cfg.name)},\"version\":${json_string(cfg.version)},\"entry\":${json_string(cfg.entry)},\"binary\":${json_string(cfg.binary)},\"project_root\":${json_string(cfg.project_root)},\"config_path\":${json_string(cfg.config_path)},\"icon\":${json_string(cfg.icon)},\"resources\":${cfg.resources.len()},\"signing\":${json_string(cfg.signing)},\"notarize\":${if cfg.notarize { "true" } else { "false" }}}"
+        say_line(out)
+    } else {
+        say_line("id: ${cfg.id}")
+        say_line("name: ${cfg.name}")
+        say_line("version: ${cfg.version}")
+        say_line("entry: ${cfg.entry}")
+        say_line("binary: ${cfg.binary}")
+        say_line("project_root: ${cfg.project_root}")
+        say_line("config_path: ${cfg.config_path}")
+        say_line("icon: ${cfg.icon}")
+        say_line("resources: ${cfg.resources.len()}")
+        say_line("signing: ${cfg.signing}")
+        say_line("notarize: ${cfg.notarize}")
+    }
+    0u8
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    if args.len() == 0u64 {
+        say(usage_text())
+        return 2u8
+    }
+    let cmd = args[0].clone()
+    let rest = tail(args)
+    if cmd == "help" || cmd == "-h" || cmd == "--help" { return cmd_help() }
+    if cmd == "version" || cmd == "-V" || cmd == "--version" { return cmd_version() }
+    if cmd == "doctor" { return cmd_doctor(rest)? }
+    if cmd == "init" { return cmd_init(rest)? }
+    if cmd == "config" { return cmd_config(rest)? }
+    if cmd == "build" { return cmd_build(rest)? }
+    if cmd == "verify" { return cmd_verify(rest)? }
+    fail Fault.Usage { message: "unknown command '${cmd}' (run 'blood-bundle help')" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let code = try { dispatch(args)? } catch {
+            Fault.Usage { message } => report_fault(Fault.Usage { message }),
+            Fault.Config { message } => report_fault(Fault.Config { message }),
+            Fault.Io { message } => report_fault(Fault.Io { message }),
+            Fault.Command { message } => report_fault(Fault.Command { message }),
+        }
+        code
+    }
+}

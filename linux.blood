@@ -1,0 +1,192 @@
+/// Linux AppDir, AppImage, tarball, and Debian package support.
+namespace blood_bundle
+
+fn linux_arch(target: str) -> str {
+    if target == "linux-arm64" { return "arm64" }
+    "amd64"
+}
+
+fn appimage_arch(target: str) -> str {
+    if target == "linux-arm64" { return "aarch64" }
+    "x86_64"
+}
+
+fn debian_package_name(cfg: AppConfig) -> str {
+    let base = ascii_lower(sanitize_binary_name(cfg.binary))
+    let need_prefix = base.len() < 2u64 || {
+        let b = base.byte(0u64)
+        !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8))
+    }
+    if need_prefix { "blood-${base}" } else { base }
+}
+
+fn resolve_linux_icon(cfg: AppConfig, work_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if cfg.icon.len() == 0u64 { return .None }
+    let icon_path = project_path(cfg, cfg.icon)
+    if icon_path.ends_with(".png") || icon_path.ends_with(".PNG") {
+        return .Some(icon_path)
+    }
+    if is_dir(icon_path) {
+        return find_first_png(icon_path, 0u64)
+    }
+    if icon_path.ends_with(".icns") && tool_available("sips") {
+        let out = std.path.join(work_dir, "linux-icon.png")
+        let r = run("sips", ["-s", "format", "png", icon_path, "--out", out.clone()])
+        if r.ok { return .Some(out) }
+    }
+    .None
+}
+
+fn desktop_entry(cfg: AppConfig, binary: str, icon_name: str) -> str {
+    let cats: str = ""
+    for c in cfg.linux_categories { cats.push("${c};") }
+    let comment = if cfg.linux_description.len() > 0u64 { cfg.linux_description.clone() } else { cfg.name.clone() }
+    let s: str = "[Desktop Entry]\nType=Application\n"
+    s.push("Name=${cfg.name}\n")
+    s.push("Comment=${comment}\n")
+    s.push("Exec=${binary}\n")
+    s.push("Icon=${icon_name}\n")
+    s.push("Terminal=false\n")
+    s.push("Categories=${cats}\n")
+    s
+}
+
+fn apprun_script(binary: str) -> str {
+    let s: str = "#!/bin/sh\n"
+    s.push("HERE=\"$$(dirname \"$$(readlink -f \"$$0\")\")\"\n")
+    s.push("export LD_LIBRARY_PATH=\"$$HERE/usr/lib:$$HERE/usr/lib64:$${LD_LIBRARY_PATH:-}\"\n")
+    s.push("export PATH=\"$$HERE/usr/bin:$$PATH\"\n")
+    s.push("exec \"$$HERE/usr/bin/${binary}\" \"$$@\"\n")
+    s
+}
+
+fn build_deb(cfg: AppConfig, target: str, appdir: str, out_dir: str, work_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let arch = linux_arch(target.clone())
+    let pkgname = debian_package_name(cfg)
+    let deb_path = std.path.join(out_dir, "${pkgname}_${cfg.version}_${arch}.deb")
+    let _ = remove_tree(deb_path)
+    let deb_root = std.path.join(work_dir, "deb")
+    let _ = remove_tree(deb_root)
+    if !ensure_dir(deb_root) { fail Fault.Io { message: "cannot create deb staging directory" } }
+    if !copy_tree(std.path.join(appdir, "usr"), std.path.join(deb_root, "usr")) {
+        fail Fault.Io { message: "cannot copy usr tree into deb staging" }
+    }
+    let kb = dir_size_bytes(std.path.join(deb_root, "usr")) / 1024u64 + 1u64
+    let desc = if cfg.linux_description.len() > 0u64 { cfg.linux_description.clone() } else { cfg.name.clone() }
+    let control: str = "Package: ${pkgname}\nVersion: ${cfg.version}\nSection: utils\nPriority: optional\nArchitecture: ${arch}\nMaintainer: ${cfg.linux_maintainer}\nInstalled-Size: ${kb}\nDescription: ${desc}\n"
+    if !write_text_file(std.path.join(deb_root, "DEBIAN/control"), control) {
+        fail Fault.Io { message: "cannot write deb control file" }
+    }
+    if tool_available("dpkg-deb") {
+        let r = run("dpkg-deb", ["--build", deb_root.clone(), deb_path.clone()])
+        if !r.ok { fail Fault.Command { message: "dpkg-deb failed: ${r.stderr.trim()}" } }
+        return deb_path
+    }
+    let ar_dir = std.path.join(work_dir, "ar")
+    let _ = remove_tree(ar_dir)
+    if !ensure_dir(ar_dir) { fail Fault.Io { message: "cannot create ar staging directory" } }
+    if !write_text_file(std.path.join(ar_dir, "debian-binary"), "2.0\n") {
+        fail Fault.Io { message: "cannot write debian-binary" }
+    }
+    let control_root = std.path.join(work_dir, "control")
+    let _ = remove_tree(control_root)
+    if !ensure_dir(control_root) { fail Fault.Io { message: "cannot create control staging directory" } }
+    if !write_text_file(std.path.join(control_root, "control"), control) {
+        fail Fault.Io { message: "cannot write control for archive" }
+    }
+    let ct = run_in("tar", ["-czf", std.path.join(ar_dir, "control.tar.gz"), "-C", control_root.clone(), "."], ar_dir.clone())
+    if !ct.ok { fail Fault.Command { message: "tar control failed: ${ct.stderr.trim()}" } }
+    let dt = run_in("tar", ["-czf", std.path.join(ar_dir, "data.tar.gz"), "-C", deb_root.clone(), "usr"], ar_dir.clone())
+    if !dt.ok { fail Fault.Command { message: "tar data failed: ${dt.stderr.trim()}" } }
+    let ar = run_in("ar", ["-rcS", deb_path.clone(), "debian-binary", "control.tar.gz", "data.tar.gz"], ar_dir.clone())
+    if !ar.ok { fail Fault.Command { message: "ar failed: ${ar.stderr.trim()}" } }
+    deb_path
+}
+
+pub fn package_linux(
+    cfg: AppConfig,
+    target: str,
+    binary_path: str,
+    out_dir: str,
+    formats: Vec<str>,
+    work_dir: str,
+) -> Vec<Artifact> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let artifacts: Vec<Artifact> = []
+    if !ensure_dir(out_dir) { fail Fault.Io { message: "cannot create output directory: ${out_dir}" } }
+    let safe = sanitize_binary_name(cfg.name)
+    let appdir_name = "${safe}-${cfg.version}-${target}.AppDir"
+    let appdir = std.path.join(out_dir, appdir_name)
+    let _ = remove_tree(appdir)
+    let usr_bin = std.path.join(appdir, "usr/bin")
+    let usr_lib = std.path.join(appdir, "usr/lib")
+    let usr_share = std.path.join(appdir, "usr/share")
+    let app_share = std.path.join(usr_share, cfg.id.clone())
+    let apps_dir = std.path.join(usr_share, "applications")
+    let icons_dir = std.path.join(usr_share, "icons/hicolor/512x512/apps")
+    if !ensure_dir(usr_bin) || !ensure_dir(usr_lib) || !ensure_dir(app_share) || !ensure_dir(apps_dir) || !ensure_dir(icons_dir) {
+        fail Fault.Io { message: "cannot create AppDir at ${appdir}" }
+    }
+    if !copy_file(binary_path, std.path.join(usr_bin, cfg.binary.clone())) {
+        fail Fault.Io { message: "cannot copy binary into AppDir" }
+    }
+    let _ = run("/bin/chmod", ["755", std.path.join(usr_bin, cfg.binary.clone())])
+    for lib in cfg.linux_libs {
+        let lib_path = if is_abs_path(lib) { lib.clone() } else { std.path.join(cfg.project_root, lib.clone()) }
+        if !file_exists(lib_path) { fail Fault.Config { message: "Linux library not found: ${lib}" } }
+        let dst = std.path.join(usr_lib, basename(lib_path.clone()))
+        if !copy_file(lib_path, dst) { fail Fault.Io { message: "cannot copy library ${lib}" } }
+    }
+    for rel in cfg.resources {
+        let src = project_path(cfg, rel.clone())
+        if !copy_tree(src, std.path.join(app_share, rel.clone())) {
+            fail Fault.Io { message: "cannot copy resource ${rel}" }
+        }
+    }
+    let icon_name = cfg.id.clone()
+    let icon_png = resolve_linux_icon(cfg, work_dir.clone())
+    if icon_png is .Some(png) {
+        let root_icon = std.path.join(appdir, "${icon_name}.png")
+        if !copy_file(png.clone(), root_icon) { fail Fault.Io { message: "cannot copy Linux root icon" } }
+        let theme_icon = std.path.join(icons_dir, "${icon_name}.png")
+        if !copy_file(png, theme_icon) { fail Fault.Io { message: "cannot copy Linux theme icon" } }
+    } else if cfg.icon.len() > 0u64 {
+        fail Fault.Config { message: "Linux packaging needs a PNG icon (or a directory containing one): ${cfg.icon}" }
+    }
+    let apprun = std.path.join(appdir, "AppRun")
+    if !write_text_file(apprun, apprun_script(cfg.binary.clone())) {
+        fail Fault.Io { message: "cannot write AppRun" }
+    }
+    let _ = run("/bin/chmod", ["755", apprun.clone()])
+    let desktop = desktop_entry(cfg, cfg.binary.clone(), icon_name.clone())
+    if !write_text_file(std.path.join(appdir, "${icon_name}.desktop"), desktop.clone()) {
+        fail Fault.Io { message: "cannot write root desktop entry" }
+    }
+    if !write_text_file(std.path.join(apps_dir, "${icon_name}.desktop"), desktop) {
+        fail Fault.Io { message: "cannot write applications desktop entry" }
+    }
+    if has_flag(formats, "dir") {
+        artifacts.push(Artifact { kind: "appdir", path: appdir.clone() })
+    }
+    if has_flag(formats, "tar") {
+        let tar_path = std.path.join(out_dir, "${safe}-${cfg.version}-${target}.tar.gz")
+        let _ = remove_tree(tar_path)
+        let r = run("tar", ["-czf", tar_path.clone(), "-C", out_dir.clone(), appdir_name.clone()])
+        if !r.ok { fail Fault.Command { message: "tar failed: ${r.stderr.trim()}" } }
+        artifacts.push(Artifact { kind: "tar", path: tar_path })
+    }
+    if has_flag(formats, "deb") {
+        let deb_path = build_deb(cfg, target.clone(), appdir.clone(), out_dir.clone(), work_dir.clone())?
+        artifacts.push(Artifact { kind: "deb", path: deb_path })
+    }
+    if has_flag(formats, "appimage") {
+        if !tool_available("appimagetool") {
+            fail Fault.Command { message: "appimagetool not found on PATH; install it or omit the appimage format" }
+        }
+        let image_path = std.path.join(out_dir, "${safe}-${cfg.version}-${target}.AppImage")
+        let _ = remove_tree(image_path)
+        let r = run_env("appimagetool", [appdir.clone(), image_path.clone()], ["ARCH=${appimage_arch(target.clone())}"])
+        if !r.ok { fail Fault.Command { message: "appimagetool failed: ${r.stderr.trim()}" } }
+        artifacts.push(Artifact { kind: "appimage", path: image_path })
+    }
+    artifacts
+}

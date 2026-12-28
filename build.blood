@@ -1,0 +1,332 @@
+/// `blood-bundle build` command and target dispatch.
+namespace blood_bundle
+
+pub struct BuildOptions {
+    pub config: str
+    pub project: str
+    pub target: str
+    pub out: str
+    pub formats_raw: str
+    pub formats_set: bool
+    pub binary: str
+    pub blood: str
+    pub entry: str
+    pub icon: str
+    pub dev: bool
+    pub symbols: bool
+    pub sign: str
+    pub identity: str
+    pub entitlements: str
+    pub notarize: bool
+    pub notarize_set: bool
+    pub notary_profile: str
+    pub json: bool
+}
+
+fn default_build_options() -> BuildOptions {
+    BuildOptions {
+        config: ""
+        project: ""
+        target: ""
+        out: ""
+        formats_raw: ""
+        formats_set: false
+        binary: ""
+        blood: ""
+        entry: ""
+        icon: ""
+        dev: false
+        symbols: false
+        sign: ""
+        identity: ""
+        entitlements: ""
+        notarize: false
+        notarize_set: false
+        notary_profile: ""
+        json: false
+    }
+}
+
+fn parse_build_args(args: Vec<str>) -> BuildOptions fails { Fault } {
+    let o = default_build_options()
+    let i: u64 = 0u64
+    let positional: str = ""
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--config needs a path" } }
+            o.config = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--project" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--project needs a directory" } }
+            o.project = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--target" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--target needs a target name" } }
+            o.target = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--out needs a directory" } }
+            o.out = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--format" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--format needs a list" } }
+            o.formats_raw = args[i + 1u64].clone()
+            o.formats_set = true
+            i += 2u64
+        } else if a == "--binary" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--binary needs a path" } }
+            o.binary = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--blood" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--blood needs a compiler path" } }
+            o.blood = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--entry" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--entry needs a symbol" } }
+            o.entry = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--icon" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--icon needs a path" } }
+            o.icon = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--sign" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--sign needs a mode" } }
+            o.sign = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--identity" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--identity needs a name" } }
+            o.identity = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--entitlements" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--entitlements needs a path" } }
+            o.entitlements = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--notary-profile" {
+            if i + 1u64 >= args.len() { fail Fault.Usage { message: "--notary-profile needs a name" } }
+            o.notary_profile = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--release" {
+            o.dev = false
+            i += 1u64
+        } else if a == "--dev" {
+            o.dev = true
+            i += 1u64
+        } else if a == "--symbols" {
+            o.symbols = true
+            i += 1u64
+        } else if a == "--notarize" {
+            o.notarize = true
+            o.notarize_set = true
+            i += 1u64
+        } else if a == "--no-notarize" {
+            o.notarize = false
+            o.notarize_set = true
+            i += 1u64
+        } else if a == "--json" {
+            o.json = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail Fault.Usage { message: "unknown build option '${a}'" }
+        } else {
+            if positional.len() > 0u64 || o.config.len() > 0u64 {
+                fail Fault.Usage { message: "multiple config paths given" }
+            }
+            o.config = a.clone()
+            i += 1u64
+        }
+    }
+    o
+}
+
+pub fn host_target() -> str needs { std.sys.Process } {
+    let s = run("uname", ["-s"]).stdout.trim().clone()
+    let m = run("uname", ["-m"]).stdout.trim().clone()
+    if s == "Darwin" {
+        if m == "arm64" || m == "aarch64" { return "macos-arm64" }
+        return "macos-x64"
+    }
+    if s == "Linux" {
+        if m == "x86_64" || m == "amd64" { return "linux-x64" }
+        if m == "aarch64" || m == "arm64" { return "linux-arm64" }
+    }
+    if s == "MINGW64_NT-10.0" || s == "MSYS_NT-10.0" { return "windows-x64" }
+    ""
+}
+
+pub fn target_triple(target: str) -> str {
+    if target == "macos-arm64" { return "aarch64-apple-darwin" }
+    if target == "macos-x64" { return "x86_64-apple-darwin" }
+    if target == "linux-x64" { return "x86_64-unknown-linux-gnu" }
+    if target == "linux-arm64" { return "aarch64-unknown-linux-gnu" }
+    if target == "windows-x64" { return "x86_64-pc-windows-msvc" }
+    if target == "windows-arm64" { return "aarch64-pc-windows-msvc" }
+    ""
+}
+
+fn target_default_formats(target: str) -> Vec<str> {
+    if target.starts_with("macos-") { return ["app", "dmg"] }
+    if target.starts_with("linux-") { return ["tar", "deb"] }
+    if target.starts_with("windows-") { return ["dir", "zip", "iss"] }
+    []
+}
+
+fn target_all_formats(target: str) -> Vec<str> {
+    if target.starts_with("macos-") { return ["app", "dmg", "zip"] }
+    if target.starts_with("linux-") { return ["appimage", "deb", "tar", "dir"] }
+    if target.starts_with("windows-") { return ["dir", "zip", "iss"] }
+    []
+}
+
+fn format_allowed(target: str, fmt: str) -> bool {
+    if target.starts_with("macos-") { return fmt == "app" || fmt == "dmg" || fmt == "zip" }
+    if target.starts_with("linux-") { return fmt == "appimage" || fmt == "deb" || fmt == "tar" || fmt == "dir" }
+    if target.starts_with("windows-") { return fmt == "dir" || fmt == "zip" || fmt == "iss" }
+    false
+}
+
+fn expand_formats(raw: str, target: str) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let f = part.trim().clone()
+        if f.len() == 0u64 { continue }
+        if f == "all" {
+            for a in target_all_formats(target) {
+                if !has_flag(out, a) { out.push(a.clone()) }
+            }
+            continue
+        }
+        if !format_allowed(target, f.clone()) {
+            fail Fault.Usage { message: "format '${f}' is not supported for target ${target}" }
+        }
+        if !has_flag(out, f.clone()) { out.push(f) }
+    }
+    if out.len() == 0u64 { fail Fault.Usage { message: "--format is empty" } }
+    out
+}
+
+fn resolve_compiler(opts: BuildOptions) -> str needs { std.sys.Env } {
+    if opts.blood.len() > 0u64 { return opts.blood.clone() }
+    if std.sys.Env.var("BLOOD") is .Some(v) {
+        if v.len() > 0u64 { return v }
+    }
+    "blood"
+}
+
+fn build_binary(cfg: AppConfig, opts: BuildOptions, target: str, work_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    if opts.binary.len() > 0u64 {
+        let resolved = try { std.sys.Fs.resolve(opts.binary)? } catch {
+            std.sys.IoError { .. } => fail Fault.Io { message: "binary not found: ${opts.binary}" },
+        }
+        return resolved
+    }
+    let compiler = resolve_compiler(opts)
+    let probe = run(compiler.clone(), ["--version"])
+    if !probe.ok {
+        let detail = if probe.stderr.len() > 0u64 { probe.stderr.trim().clone() } else { probe.stdout.trim().clone() }
+        fail Fault.Command { message: "cannot run Blood compiler '${compiler}': ${detail}" }
+    }
+    let ext = if target.starts_with("windows-") { ".exe" } else { "" }
+    let out_bin = std.path.join(work_dir, "${cfg.binary}${ext}")
+    let args: Vec<str> = ["build"]
+    if opts.dev { args.push("--dev") } else { args.push("--release") }
+    if opts.symbols { args.push("--symbols") }
+    args.push("--target")
+    args.push(target.clone())
+    args.push(cfg.entry.clone())
+    args.push("-o")
+    args.push(out_bin.clone())
+    let r = run_in(compiler, args, cfg.project_root.clone())
+    if !r.ok {
+        let detail = if r.stderr.len() > 0u64 { r.stderr.trim().clone() } else { r.stdout.trim().clone() }
+        fail Fault.Command { message: "blood build failed: ${detail}" }
+    }
+    if !file_exists(out_bin) {
+        fail Fault.Command { message: "blood build reported success but produced no binary at ${out_bin}" }
+    }
+    out_bin
+}
+
+fn print_build_report(cfg: AppConfig, target: str, artifacts: Vec<Artifact>, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let out: str = "{\"ok\":true,\"target\":${json_string(target)},\"app\":${json_string(cfg.name)},\"version\":${json_string(cfg.version)},\"artifacts\":["
+        let i: u64 = 0u64
+        for a in artifacts {
+            if i > 0u64 { out.push(",") }
+            out.push("{\"kind\":${json_string(a.kind)},\"path\":${json_string(a.path)}}")
+            i += 1u64
+        }
+        out.push("]}")
+        say_line(out)
+    } else {
+        say_line("built ${cfg.name} ${cfg.version} (${target})")
+        for a in artifacts {
+            say_line("  ${a.kind}: ${a.path}")
+        }
+    }
+}
+
+fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        say(usage_text())
+        return 0u8
+    }
+    let opts = parse_build_args(args)?
+    let config_path = if opts.config.len() > 0u64 {
+        if opts.project.len() > 0u64 && !is_abs_path(opts.config) { std.path.join(opts.project, opts.config) } else { opts.config.clone() }
+    } else if opts.project.len() > 0u64 {
+        std.path.join(opts.project, "bundle.toml")
+    } else {
+        "bundle.toml"
+    }
+    let cfg = load_config(config_path)?
+    if opts.entry.len() > 0u64 { cfg.entry = opts.entry.clone() }
+    if opts.icon.len() > 0u64 {
+        cfg.icon = opts.icon.clone()
+        if !file_exists(project_path(cfg, cfg.icon)) {
+            fail Fault.Config { message: "icon file not found: ${opts.icon}" }
+        }
+    }
+    if opts.sign.len() > 0u64 {
+        if opts.sign != "auto" && opts.sign != "adhoc" && opts.sign != "identity" && opts.sign != "none" {
+            fail Fault.Usage { message: "--sign must be auto, adhoc, identity, or none" }
+        }
+        cfg.signing = opts.sign.clone()
+    }
+    if opts.identity.len() > 0u64 { cfg.identity = opts.identity.clone() }
+    if opts.entitlements.len() > 0u64 {
+        cfg.entitlements = opts.entitlements.clone()
+        if !file_exists(project_path(cfg, cfg.entitlements)) {
+            fail Fault.Config { message: "entitlements file not found: ${opts.entitlements}" }
+        }
+    }
+    if opts.notarize_set { cfg.notarize = opts.notarize }
+    if opts.notary_profile.len() > 0u64 { cfg.notary_profile = opts.notary_profile.clone() }
+
+    let target = if opts.target.len() > 0u64 { opts.target.clone() } else { host_target() }
+    if target.len() == 0u64 || target_triple(target) == "" {
+        fail Fault.Usage { message: "unsupported target '${target}' (use macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64, or windows-arm64)" }
+    }
+    let formats = if opts.formats_set { expand_formats(opts.formats_raw.clone(), target.clone())? } else { target_default_formats(target.clone()) }
+    let out_dir = if opts.out.len() > 0u64 {
+        if is_abs_path(opts.out) { opts.out.clone() } else { std.path.join(cfg.project_root, opts.out) }
+    } else {
+        std.path.join(cfg.project_root, "dist")
+    }
+    if !ensure_dir(out_dir) { fail Fault.Io { message: "cannot create output directory: ${out_dir}" } }
+    let work_dir = unique_temp_path(out_dir, "work")
+    let _ = remove_tree(work_dir)
+    if !ensure_dir(work_dir) { fail Fault.Io { message: "cannot create work directory: ${work_dir}" } }
+    defer { let _ = remove_tree(work_dir) }
+
+    let binary_path = build_binary(cfg, opts, target.clone(), work_dir.clone())?
+    let artifacts = if target.starts_with("macos-") {
+        package_macos(cfg, target.clone(), binary_path, out_dir.clone(), formats, work_dir.clone())?
+    } else if target.starts_with("linux-") {
+        package_linux(cfg, target.clone(), binary_path, out_dir.clone(), formats, work_dir.clone())?
+    } else {
+        package_windows(cfg, target.clone(), binary_path, out_dir.clone(), formats, work_dir.clone())?
+    }
+    print_build_report(cfg, target, artifacts, opts.json)
+    0u8
+}

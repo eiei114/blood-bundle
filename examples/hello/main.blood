@@ -1,0 +1,13 @@
+namespace hello
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let id = "com.example.hello"
+    match appbundle.resource_path(id, "assets/hello.txt") {
+        .Some(path) => {
+            let text = std.sys.Fs.read_text(path) ?? "(unreadable)\n"
+            std.sys.Stdio.write_out("hello from the bundle: ${text}")?
+        },
+        .None => std.sys.Stdio.write_out("hello (no bundled resource found)\n")?,
+    }
+    0
+}

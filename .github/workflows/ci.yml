@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+          - name: Linux x64
+            os: ubuntu-24.04
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood pkg fetch
+
+      - name: Check, lint, and test
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          blood lint
+          blood test
+
+      - name: Integration
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          bash tests/integration.sh

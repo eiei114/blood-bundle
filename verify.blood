@@ -1,0 +1,314 @@
+/// `blood-bundle verify` command and artifact integrity checks.
+namespace blood_bundle
+
+pub struct VerifyReport {
+    pub ok: bool
+    pub kind: str
+    pub path: str
+    pub signed: bool
+    pub notarized: bool
+    pub notes: Vec<str>
+    pub errors: Vec<str>
+}
+
+fn new_report(kind: str, path: str) -> VerifyReport {
+    VerifyReport {
+        ok: true
+        kind: kind.clone()
+        path: path.clone()
+        signed: false
+        notarized: false
+        notes: []
+        errors: []
+    }
+}
+
+fn plist_get(plist: str, key: str) -> Option<str> needs { std.sys.Process } {
+    let r = run("plutil", ["-extract", key.clone(), "raw", "-o", "-", plist.clone()])
+    if r.ok { .Some(r.stdout.trim().clone()) } else { .None }
+}
+
+fn verify_macos_app(path: str, require_signature: bool, require_notarized: bool) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("app", path.clone())
+    let plist = std.path.join(path, "Contents/Info.plist")
+    if !file_exists(plist) {
+        report.errors.push("missing Contents/Info.plist")
+        report.ok = false
+        return report
+    }
+    let lint = run("plutil", ["-lint", plist.clone()])
+    if !lint.ok {
+        report.errors.push("Info.plist is invalid: ${lint.stdout.trim()} ${lint.stderr.trim()}")
+    } else {
+        report.notes.push("Info.plist: valid")
+    }
+    let executable = match plist_get(plist, "CFBundleExecutable") {
+        .Some(v) => v,
+        .None => {
+            report.errors.push("Info.plist has no CFBundleExecutable")
+            ""
+        },
+    }
+    let bundle_id = plist_get(plist, "CFBundleIdentifier") ?? ""
+    let version = plist_get(plist, "CFBundleShortVersionString") ?? ""
+    if bundle_id.len() == 0u64 { report.errors.push("Info.plist has no CFBundleIdentifier") }
+    if version.len() == 0u64 { report.errors.push("Info.plist has no CFBundleShortVersionString") }
+    if executable.len() > 0u64 {
+        let exe_path = std.path.join(path, "Contents/MacOS/${executable}")
+        if !file_exists(exe_path) {
+            report.errors.push("missing executable: Contents/MacOS/${executable}")
+        } else if !run("/bin/test", ["-x", exe_path]).ok {
+            report.errors.push("executable is not executable: Contents/MacOS/${executable}")
+        } else {
+            report.notes.push("executable: Contents/MacOS/${executable}")
+        }
+    }
+    let icon = plist_get(plist, "CFBundleIconFile") ?? ""
+    if icon.len() > 0u64 {
+        let res = std.path.join(path, "Contents/Resources")
+        let icns = std.path.join(res, "${icon}.icns")
+        let raw = std.path.join(res, icon.clone())
+        if !file_exists(icns) && !file_exists(raw) {
+            report.errors.push("missing icon file for CFBundleIconFile '${icon}'")
+        } else {
+            report.notes.push("icon: ${icon}")
+        }
+    }
+    let dv = run("codesign", ["-dv", path.clone()])
+    let cv = run("codesign", ["--verify", "--deep", "--strict", path.clone()])
+    if cv.ok {
+        report.signed = true
+        report.notes.push("codesign: valid")
+    } else if dv.ok {
+        report.signed = true
+        report.errors.push("codesign verification failed: ${cv.stderr.trim()}")
+    } else {
+        report.signed = false
+        report.notes.push("codesign: not signed")
+    }
+    let staple = run("xcrun", ["stapler", "validate", path.clone()])
+    if staple.ok {
+        report.notarized = true
+        report.notes.push("notarization: stapled ticket valid")
+    } else {
+        report.notarized = false
+        report.notes.push("notarization: no stapled ticket")
+    }
+    if require_signature && !report.signed {
+        report.errors.push("signature required but app is not signed")
+    }
+    if require_notarized && !report.notarized {
+        report.errors.push("notarization required but app is not notarized")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_dmg(path: str, require_notarized: bool) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("dmg", path.clone())
+    let r = run("hdiutil", ["verify", path.clone()])
+    if r.ok {
+        report.notes.push("hdiutil verify: valid")
+    } else {
+        report.errors.push("hdiutil verify failed: ${r.stderr.trim()}")
+    }
+    let staple = run("xcrun", ["stapler", "validate", path.clone()])
+    if staple.ok {
+        report.notarized = true
+        report.notes.push("notarization: stapled ticket valid")
+    } else {
+        report.notarized = false
+        report.notes.push("notarization: no stapled ticket")
+    }
+    if require_notarized && !report.notarized {
+        report.errors.push("notarization required but dmg is not notarized")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_zip(path: str) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("zip", path.clone())
+    let r = run("unzip", ["-t", path.clone()])
+    if r.ok {
+        report.notes.push("unzip -t: valid archive")
+    } else {
+        report.errors.push("unzip -t failed: ${r.stderr.trim()}")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_tar(path: str) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("tar", path.clone())
+    let r = run("tar", ["-tzf", path.clone()])
+    if r.ok {
+        report.notes.push("tar -tzf: valid archive")
+    } else {
+        report.errors.push("tar -tzf failed: ${r.stderr.trim()}")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_deb(path: str) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("deb", path.clone())
+    let r = run("ar", ["t", path.clone()])
+    if !r.ok {
+        report.errors.push("ar t failed: ${r.stderr.trim()}")
+    } else {
+        let out = r.stdout
+        if !out.contains("debian-binary") { report.errors.push("deb is missing debian-binary") }
+        if !out.contains("control.tar") { report.errors.push("deb is missing control.tar") }
+        if !out.contains("data.tar") { report.errors.push("deb is missing data.tar") }
+        if report.errors.len() == 0u64 { report.notes.push("ar members: debian-binary, control.tar, data.tar") }
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_appimage(path: str) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("appimage", path.clone())
+    if !run("/bin/test", ["-x", path.clone()]).ok {
+        report.errors.push("AppImage is not executable")
+    }
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => [] }
+    if bytes.len() < 4u64 || bytes[0] != 127u8 || bytes[1] != 69u8 || bytes[2] != 76u8 || bytes[3] != 70u8 {
+        report.errors.push("file is not an ELF binary")
+    } else {
+        report.notes.push("ELF header: present")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_appdir(path: str) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("appdir", path.clone())
+    let apprun = std.path.join(path, "AppRun")
+    if !file_exists(apprun) {
+        report.errors.push("missing AppRun")
+    } else if !run("/bin/test", ["-x", apprun]).ok {
+        report.errors.push("AppRun is not executable")
+    } else {
+        report.notes.push("AppRun: executable")
+    }
+    let usr_bin = std.path.join(path, "usr/bin")
+    if !is_dir(usr_bin) {
+        report.errors.push("missing usr/bin")
+    } else {
+        let entries = try { std.sys.Fs.list(usr_bin)? } catch { std.sys.IoError { .. } => [] }
+        let found_bin = false
+        for e in entries {
+            if e.kind == std.sys.FileKind.File { found_bin = true }
+        }
+        if !found_bin { report.errors.push("usr/bin has no executable") } else { report.notes.push("usr/bin: present") }
+    }
+    let applications = std.path.join(path, "usr/share/applications")
+    if !is_dir(applications) {
+        report.errors.push("missing usr/share/applications")
+    } else {
+        report.notes.push("desktop entry directory: present")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_windows_dir(path: str) -> VerifyReport needs { std.sys.Fs, std.sys.Process } {
+    let report = new_report("windows-dir", path.clone())
+    let entries = try { std.sys.Fs.list(path.clone())? } catch { std.sys.IoError { .. } => [] }
+    let found_exe = false
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".exe") { found_exe = true }
+    }
+    if !found_exe {
+        report.errors.push("portable directory has no .exe")
+    } else {
+        report.notes.push("portable .exe: present")
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn verify_iss(path: str) -> VerifyReport needs { std.sys.Fs } {
+    let report = new_report("iss", path.clone())
+    match read_text_file(path) {
+        .Some(text) => {
+            if text.contains("[Setup]") && text.contains("[Files]") {
+                report.notes.push("Inno Setup script: [Setup] and [Files] present")
+            } else {
+                report.errors.push("Inno Setup script is missing [Setup] or [Files]")
+            }
+        },
+        .None => report.errors.push("cannot read Inno Setup script"),
+    }
+    report.ok = report.errors.len() == 0u64
+    report
+}
+
+fn print_verify_report(report: VerifyReport, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let out: str = "{\"ok\":${if report.ok { "true" } else { "false" }},\"kind\":${json_string(report.kind)},\"path\":${json_string(report.path)},\"signed\":${if report.signed { "true" } else { "false" }},\"notarized\":${if report.notarized { "true" } else { "false" }},\"checks\":["
+        let i: u64 = 0u64
+        for n in report.notes {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(n))
+            i += 1u64
+        }
+        out.push("],\"errors\":[")
+        let j: u64 = 0u64
+        for e in report.errors {
+            if j > 0u64 { out.push(",") }
+            out.push(json_string(e))
+            j += 1u64
+        }
+        out.push("]}")
+        say_line(out)
+    } else {
+        if report.ok { say_line("verify: ok (${report.kind}) ${report.path}") } else { say_line("verify: failed (${report.kind}) ${report.path}") }
+        for n in report.notes { say_line("  ok: ${n}") }
+        for e in report.errors { say_line("  error: ${e}") }
+    }
+}
+
+fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    let json = has_flag(args, "--json")
+    let require_signature = has_flag(args, "--require-signature")
+    let require_notarized = has_flag(args, "--require-notarized")
+    let path: str = ""
+    for a in args {
+        if a == "--json" || a == "--require-signature" || a == "--require-notarized" { continue }
+        if a.starts_with("-") { fail Fault.Usage { message: "unknown verify option '${a}'" } }
+        if path.len() > 0u64 { fail Fault.Usage { message: "verify takes one artifact path" } }
+        path = a.clone()
+    }
+    if path.len() == 0u64 { fail Fault.Usage { message: "verify needs an artifact path" } }
+    if !file_exists(path) { fail Fault.Io { message: "artifact not found: ${path}" } }
+    let report = if path.ends_with(".app") || is_dir(std.path.join(path, "Contents/Resources")) {
+        verify_macos_app(path, require_signature, require_notarized)
+    } else if path.ends_with(".dmg") {
+        verify_dmg(path, require_notarized)
+    } else if path.ends_with(".zip") {
+        verify_zip(path)
+    } else if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
+        verify_tar(path)
+    } else if path.ends_with(".deb") {
+        verify_deb(path)
+    } else if path.ends_with(".iss") {
+        verify_iss(path)
+    } else if path.ends_with(".AppImage") {
+        verify_appimage(path)
+    } else if is_dir(path) {
+        if file_exists(std.path.join(path, "AppRun")) {
+            verify_appdir(path)
+        } else {
+            verify_windows_dir(path)
+        }
+    } else {
+        let r = new_report("unknown", path)
+        r.errors.push("unrecognized artifact type")
+        r.ok = false
+        r
+    }
+    print_verify_report(report, json)
+    if report.ok { 0u8 } else { 1u8 }
+}

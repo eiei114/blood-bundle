@@ -1,0 +1,7 @@
+/// `appbundle`: locate resources packaged by blood-bundle.
+Package {
+    name: "appbundle"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Process]
+    test_caps: [.Fs, .Env, .Process]
+}

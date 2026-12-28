@@ -1,0 +1,94 @@
+/// Locate resources shipped inside a blood-bundle desktop app.
+namespace appbundle
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    ""
+}
+
+fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Map an executable path to its bundle resource root.
+/// - macOS: `<bundle>.app/Contents/MacOS/app` -> `<bundle>.app/Contents/Resources`
+/// - Linux: `<prefix>/usr/bin/app` -> `<prefix>/usr/share/<app_id>`
+/// - Windows/portable: `<dir>/app.exe` -> `<dir>/resources`
+pub fn root_from_exe(exe_path: str, app_id: str) -> Option<str> needs { std.sys.Fs } {
+    let exe_dir = std.path.parent(exe_path) ?? ""
+    if exe_dir.len() == 0u64 { return .None }
+    let parent = std.path.parent(exe_dir) ?? ""
+    if parent.len() > 0u64 && base_name(parent) == "Contents" {
+        let res = std.path.join(parent, "Resources")
+        if dir_exists(res.clone()) { return .Some(res) }
+    }
+    if parent.len() > 0u64 && base_name(parent) == "usr" {
+        let share = std.path.join(std.path.join(parent, "share"), app_id)
+        if dir_exists(share.clone()) { return .Some(share) }
+    }
+    let res = std.path.join(exe_dir, "resources")
+    if dir_exists(res.clone()) { return .Some(res) }
+    .None
+}
+
+/// Resource root for the running app. `BLOOD_BUNDLE_RESOURCES` overrides discovery
+/// (useful for development and tests).
+pub fn resource_root(app_id: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_BUNDLE_RESOURCES") is .Some(v) {
+        if v.len() > 0u64 && dir_exists(v.clone()) { return .Some(v) }
+    }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return .None }
+    root_from_exe(exe, app_id)
+}
+
+/// Absolute path to a resource file inside the bundle, if it exists.
+pub fn resource_path(app_id: str, relative: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let root = resource_root(app_id)?
+    let p = std.path.join(root, relative)
+    if file_exists(p.clone()) { .Some(p) } else { .None }
+}
+
+test "appbundle: macOS app resource root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/App/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("/App/Contents/Resources")?
+        if root_from_exe("/App/Contents/MacOS/App", "com.example.app") is .Some(p) {
+            assert p == "/App/Contents/Resources"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "appbundle: Linux AppDir resource root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/AppDir/usr/bin")?
+        std.sys.Fs.make_dir_all("/AppDir/usr/share/com.example.app")?
+        if root_from_exe("/AppDir/usr/bin/app", "com.example.app") is .Some(p) {
+            assert p == "/AppDir/usr/share/com.example.app"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "appbundle: Windows portable resource root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/portable")?
+        std.sys.Fs.make_dir_all("/portable/resources")?
+        if root_from_exe("/portable/app.exe", "com.example.app") is .Some(p) {
+            assert p == "/portable/resources"
+        } else {
+            assert false
+        }
+    }
+}

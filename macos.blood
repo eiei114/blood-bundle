@@ -1,0 +1,316 @@
+/// macOS `.app` bundle, icon, Info.plist, code signing, notarization, zip, and DMG support.
+namespace blood_bundle
+
+pub struct SigningPlan {
+    pub mode: str
+    pub identity: str
+}
+
+fn find_identity(kind: str) -> str needs { std.sys.Process } {
+    let r = run("security", ["find-identity", "-v", "-p", "codesigning"])
+    if !r.ok { return "" }
+    for line in r.stdout.lines() {
+        if line.contains(kind) {
+            let parts = line.split("\"")
+            if parts.len() >= 2u64 { return parts[1].clone() }
+        }
+    }
+    ""
+}
+
+pub fn resolve_signing(cfg: AppConfig) -> SigningPlan needs { std.sys.Process } {
+    let mode = cfg.signing.clone()
+    if mode == "none" { return SigningPlan { mode: "none", identity: "" } }
+    if mode == "adhoc" { return SigningPlan { mode: "adhoc", identity: "" } }
+    if mode == "identity" {
+        let id = if cfg.identity.len() > 0u64 { cfg.identity.clone() } else {
+            let d = find_identity("Developer ID Application:")
+            if d.len() > 0u64 { d } else { find_identity("Apple Development:") }
+        }
+        return SigningPlan { mode: "identity", identity: id }
+    }
+    if cfg.identity.len() > 0u64 {
+        return SigningPlan { mode: "identity", identity: cfg.identity.clone() }
+    }
+    let d = find_identity("Developer ID Application:")
+    if d.len() > 0u64 { return SigningPlan { mode: "identity", identity: d } }
+    let a = find_identity("Apple Development:")
+    if a.len() > 0u64 { return SigningPlan { mode: "identity", identity: a } }
+    SigningPlan { mode: "adhoc", identity: "" }
+}
+
+pub fn find_first_png(dir: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > 8u64 { return .None }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".png") { return .Some(p) }
+        if e.kind == std.sys.FileKind.Dir {
+            if find_first_png(p, depth + 1u64) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+fn png_to_icns(png: str, resources_dir: str, work_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let iconset = std.path.join(work_dir, "AppIcon.iconset")
+    let _ = remove_tree(iconset)
+    if !ensure_dir(iconset) { return false }
+    let sizes: [u64; 5] = [16u64, 32u64, 128u64, 256u64, 512u64]
+    for sz in sizes {
+        let out1 = std.path.join(iconset, "icon_${sz}x${sz}.png")
+        let r1 = run("sips", ["-z", "${sz}", "${sz}", png.clone(), "--out", out1])
+        if !r1.ok { return false }
+        let big = sz * 2u64
+        let out2 = std.path.join(iconset, "icon_${sz}x${sz}@2x.png")
+        let r2 = run("sips", ["-z", "${big}", "${big}", png.clone(), "--out", out2])
+        if !r2.ok { return false }
+    }
+    let out_icns = std.path.join(resources_dir, "AppIcon.icns")
+    run("iconutil", ["-c", "icns", iconset, "-o", out_icns]).ok
+}
+
+fn make_icon(cfg: AppConfig, resources_dir: str, work_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if cfg.icon.len() == 0u64 { return false }
+    let icon_path = project_path(cfg, cfg.icon)
+    if icon_path.ends_with(".icns") {
+        return copy_file(icon_path, std.path.join(resources_dir, "AppIcon.icns"))
+    }
+    if is_dir(icon_path) {
+        let actool_out = std.path.join(work_dir, "actool")
+        if ensure_dir(actool_out) {
+            let partial = std.path.join(actool_out, "partial.plist")
+            let r = run("xcrun", [
+                "actool", icon_path.clone(), "--compile", actool_out.clone(),
+                "--app-icon", "AppIcon", "--platform", "macosx",
+                "--minimum-deployment-target", cfg.macos_min.clone(),
+                "--output-partial-info-plist", partial
+            ])
+            if r.ok {
+                let mut_ok: bool = false
+                let icns = std.path.join(actool_out, "AppIcon.icns")
+                if file_exists(icns) && copy_file(icns, std.path.join(resources_dir, "AppIcon.icns")) {
+                    mut_ok = true
+                }
+                let car = std.path.join(actool_out, "Assets.car")
+                if file_exists(car) && copy_file(car, std.path.join(resources_dir, "Assets.car")) {
+                    mut_ok = true
+                }
+                if mut_ok { return true }
+            }
+        }
+        if find_first_png(icon_path, 0u64) is .Some(png) {
+            return png_to_icns(png, resources_dir, work_dir)
+        }
+        return false
+    }
+    if icon_path.ends_with(".png") || icon_path.ends_with(".PNG") {
+        return png_to_icns(icon_path, resources_dir, work_dir)
+    }
+    false
+}
+
+fn url_types_xml(cfg: AppConfig) -> str {
+    if cfg.url_schemes.len() == 0u64 { return "" }
+    let s: str = "  <key>CFBundleURLTypes</key>\n  <array>\n    <dict>\n"
+    s.push("      <key>CFBundleURLName</key><string>${xml_escape(cfg.id)}</string>\n")
+    s.push("      <key>CFBundleURLSchemes</key>\n      <array>\n")
+    for scheme in cfg.url_schemes {
+        s.push("        <string>${xml_escape(scheme)}</string>\n")
+    }
+    s.push("      </array>\n    </dict>\n  </array>\n")
+    s
+}
+
+fn document_types_xml(cfg: AppConfig) -> str {
+    if cfg.file_extensions.len() == 0u64 { return "" }
+    let s: str = "  <key>CFBundleDocumentTypes</key>\n  <array>\n    <dict>\n"
+    s.push("      <key>CFBundleTypeName</key><string>${xml_escape(cfg.name)} Document</string>\n")
+    s.push("      <key>CFBundleTypeRole</key><string>Editor</string>\n")
+    s.push("      <key>CFBundleTypeExtensions</key>\n      <array>\n")
+    for ext in cfg.file_extensions {
+        s.push("        <string>${xml_escape(ext)}</string>\n")
+    }
+    s.push("      </array>\n    </dict>\n  </array>\n")
+    s
+}
+
+fn info_plist(cfg: AppConfig, executable: str, has_icon: bool) -> str {
+    let s: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    s.push("  <key>CFBundleDevelopmentRegion</key><string>en</string>\n")
+    s.push("  <key>CFBundleExecutable</key><string>${xml_escape(executable)}</string>\n")
+    if has_icon {
+        s.push("  <key>CFBundleIconFile</key><string>AppIcon</string>\n")
+        s.push("  <key>CFBundleIconName</key><string>AppIcon</string>\n")
+    }
+    s.push("  <key>CFBundleIdentifier</key><string>${xml_escape(cfg.id)}</string>\n")
+    s.push("  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n")
+    s.push("  <key>CFBundleName</key><string>${xml_escape(cfg.name)}</string>\n")
+    s.push("  <key>CFBundleDisplayName</key><string>${xml_escape(cfg.name)}</string>\n")
+    s.push("  <key>CFBundlePackageType</key><string>APPL</string>\n")
+    s.push("  <key>CFBundleShortVersionString</key><string>${xml_escape(cfg.version)}</string>\n")
+    s.push("  <key>CFBundleVersion</key><string>${xml_escape(cfg.version)}</string>\n")
+    s.push("  <key>LSMinimumSystemVersion</key><string>${xml_escape(cfg.macos_min)}</string>\n")
+    s.push("  <key>LSApplicationCategoryType</key><string>${xml_escape(cfg.category)}</string>\n")
+    s.push("  <key>NSHighResolutionCapable</key><true/>\n")
+    if cfg.copyright.len() > 0u64 {
+        s.push("  <key>NSHumanReadableCopyright</key><string>${xml_escape(cfg.copyright)}</string>\n")
+    }
+    s.push(url_types_xml(cfg))
+    s.push(document_types_xml(cfg))
+    s.push("</dict>\n</plist>\n")
+    s
+}
+
+fn sign_app(app_path: str, cfg: AppConfig, plan: SigningPlan, entitlements_path: str) needs { std.sys.Process } fails { Fault } {
+    if plan.mode == "none" { return }
+    let sign_id = if plan.mode == "adhoc" { "-" } else { plan.identity.clone() }
+    let args: Vec<str> = ["--force", "--sign", sign_id.clone()]
+    if plan.mode == "identity" {
+        args.push("--options")
+        args.push("runtime")
+        args.push("--timestamp")
+    }
+    if entitlements_path.len() > 0u64 {
+        args.push("--entitlements")
+        args.push(entitlements_path.clone())
+    }
+    args.push("--identifier")
+    args.push(cfg.id.clone())
+    args.push(app_path.clone())
+    let r = run("codesign", args)
+    if !r.ok {
+        fail Fault.Command { message: "codesign failed: ${r.stderr.trim()}" }
+    }
+    let v = run("codesign", ["--verify", "--deep", "--strict", app_path.clone()])
+    if !v.ok {
+        fail Fault.Command { message: "codesign verification failed: ${v.stderr.trim()}" }
+    }
+}
+
+fn notarize_path(path: str, profile: str) needs { std.sys.Process } fails { Fault } {
+    if profile.len() == 0u64 {
+        fail Fault.Config { message: "notarization requires a notary profile; set [macos].notary_profile or pass --notary-profile" }
+    }
+    let r = run("xcrun", ["notarytool", "submit", path.clone(), "--keychain-profile", profile.clone(), "--wait"])
+    if !r.ok {
+        fail Fault.Command { message: "notarization failed: ${r.stdout.trim()} ${r.stderr.trim()}" }
+    }
+}
+
+fn staple_path(path: str) needs { std.sys.Process } fails { Fault } {
+    let r = run("xcrun", ["stapler", "staple", path.clone()])
+    if !r.ok {
+        fail Fault.Command { message: "stapler failed: ${r.stderr.trim()}" }
+    }
+}
+
+fn make_zip_macos(src_dir: str, zip_path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let parent = std.path.parent(zip_path) ?? ""
+    if parent.len() > 0u64 && !ensure_dir(parent) { return false }
+    let _ = remove_tree(zip_path)
+    let r = run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", src_dir.clone(), zip_path.clone()])
+    if !r.ok { say_err("ditto failed: ${r.stderr.trim()}") }
+    r.ok
+}
+
+fn make_dmg(app_path: str, app_name: str, dmg_path: str, volume_name: str, work_dir: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let parent = std.path.parent(dmg_path) ?? ""
+    if parent.len() > 0u64 && !ensure_dir(parent) { return false }
+    let _ = remove_tree(dmg_path)
+    let stage = unique_temp_path(work_dir, "dmg")
+    let _ = remove_tree(stage)
+    if !ensure_dir(stage) { return false }
+    if !copy_tree(app_path, std.path.join(stage, app_name)) {
+        let _ = remove_tree(stage)
+        return false
+    }
+    let link = std.path.join(stage, "Applications")
+    let _ = try { std.sys.Fs.symlink("/Applications", link)?; true } catch { std.sys.IoError { .. } => false }
+    let r = run("hdiutil", ["create", "-volname", volume_name.clone(), "-srcfolder", stage.clone(), "-ov", "-format", "UDZO", dmg_path.clone()])
+    let _ = remove_tree(stage)
+    if !r.ok { say_err("hdiutil failed: ${r.stderr.trim()}") }
+    r.ok
+}
+
+pub fn package_macos(
+    cfg: AppConfig,
+    target: str,
+    binary_path: str,
+    out_dir: str,
+    formats: Vec<str>,
+    work_dir: str,
+) -> Vec<Artifact> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let artifacts: Vec<Artifact> = []
+    if !ensure_dir(out_dir) { fail Fault.Io { message: "cannot create output directory: ${out_dir}" } }
+    let app_name = "${cfg.name}.app"
+    let app_path = std.path.join(out_dir, app_name)
+    let _ = remove_tree(app_path)
+    let macos_dir = std.path.join(app_path, "Contents/MacOS")
+    let resources_dir = std.path.join(app_path, "Contents/Resources")
+    if !ensure_dir(macos_dir) || !ensure_dir(resources_dir) {
+        fail Fault.Io { message: "cannot create .app bundle at ${app_path}" }
+    }
+    let exe_name = cfg.binary.clone()
+    if !copy_file(binary_path, std.path.join(macos_dir, exe_name.clone())) {
+        fail Fault.Io { message: "cannot copy binary into ${app_path}" }
+    }
+    let has_icon = make_icon(cfg, resources_dir, work_dir)
+    if cfg.icon.len() > 0u64 && !has_icon {
+        fail Fault.Io { message: "could not create an app icon from ${cfg.icon}" }
+    }
+    for rel in cfg.resources {
+        let src = project_path(cfg, rel.clone())
+        if !copy_tree(src, std.path.join(resources_dir, rel.clone())) {
+            fail Fault.Io { message: "cannot copy resource ${rel}" }
+        }
+    }
+    if !write_text_file(std.path.join(app_path, "Contents/Info.plist"), info_plist(cfg, exe_name, has_icon)) {
+        fail Fault.Io { message: "cannot write Info.plist" }
+    }
+    if !write_text_file(std.path.join(app_path, "Contents/PkgInfo"), "APPL????") {
+        fail Fault.Io { message: "cannot write PkgInfo" }
+    }
+    let _ = run("/bin/chmod", ["-R", "u+rwX,go+rX", app_path.clone()])
+    let plan = resolve_signing(cfg)
+    if plan.mode == "identity" && plan.identity.len() == 0u64 {
+        fail Fault.Config { message: "no code signing identity found (pass --identity or use --sign adhoc)" }
+    }
+    let ent_path = if cfg.entitlements.len() > 0u64 { project_path(cfg, cfg.entitlements) } else { "" }
+    sign_app(app_path, cfg, plan, ent_path)?
+    if cfg.notarize {
+        if plan.mode != "identity" {
+            fail Fault.Config { message: "notarization requires a real signing identity, not ad-hoc" }
+        }
+        let nz = std.path.join(work_dir, "notarize.zip")
+        let _ = remove_tree(nz)
+        if !make_zip_macos(app_path, nz) { fail Fault.Io { message: "cannot create notarization archive" } }
+        notarize_path(nz, cfg.notary_profile)?
+        staple_path(app_path)?
+    }
+    let safe = sanitize_binary_name(cfg.name)
+    if has_flag(formats, "app") {
+        artifacts.push(Artifact { kind: "app", path: app_path.clone() })
+    }
+    if has_flag(formats, "zip") {
+        let zip_path = std.path.join(out_dir, "${safe}-${cfg.version}-${target}.zip")
+        if !make_zip_macos(app_path, zip_path) { fail Fault.Io { message: "cannot create zip" } }
+        artifacts.push(Artifact { kind: "zip", path: zip_path })
+    }
+    if has_flag(formats, "dmg") {
+        let dmg_path = std.path.join(out_dir, "${safe}-${cfg.version}-${target}.dmg")
+        if !make_dmg(app_path, app_name, dmg_path, cfg.name.clone(), work_dir) {
+            fail Fault.Io { message: "cannot create dmg" }
+        }
+        if plan.mode == "identity" {
+            let sr = run("codesign", ["--force", "--sign", plan.identity.clone(), "--timestamp", dmg_path.clone()])
+            if !sr.ok { fail Fault.Command { message: "codesign dmg failed: ${sr.stderr.trim()}" } }
+        }
+        if cfg.notarize {
+            notarize_path(dmg_path.clone(), cfg.notary_profile)?
+            staple_path(dmg_path.clone())?
+        }
+        artifacts.push(Artifact { kind: "dmg", path: dmg_path })
+    }
+    artifacts
+}

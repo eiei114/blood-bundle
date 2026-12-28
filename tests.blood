@@ -1,0 +1,78 @@
+/// Unit tests for blood-bundle helpers and configuration loading.
+namespace blood_bundle
+
+test "blood-bundle: xml and json escaping" {
+    assert xml_escape("A&B<C>") == "A&amp;B&lt;C&gt;"
+    assert xml_escape("\"quote\"") == "&quot;quote&quot;"
+    assert json_string("hi") == "\"hi\""
+    assert json_escape("a\"b") == "a\\\"b"
+}
+
+test "blood-bundle: names and paths" {
+    assert sanitize_binary_name("Hello World") == "Hello-World"
+    assert ascii_lower("Hello-Bundle") == "hello-bundle"
+    assert basename("/a/b/c.txt") == "c.txt"
+    assert is_abs_path("/a/b")
+    assert !is_abs_path("a/b")
+    assert shell_safe_word("hello-app")
+    assert !shell_safe_word("hello app")
+}
+
+test "blood-bundle: targets and formats" {
+    assert target_triple("macos-arm64") == "aarch64-apple-darwin"
+    assert target_triple("linux-x64") == "x86_64-unknown-linux-gnu"
+    assert target_triple("windows-x64") == "x86_64-pc-windows-msvc"
+    assert target_triple("unknown") == ""
+    let m = expand_formats("app,zip", "macos-arm64")?
+    assert m.len() == 2u64
+    assert has_flag(m, "app")
+    assert has_flag(m, "zip")
+    let w = expand_formats("all", "windows-x64")?
+    assert w.len() == 3u64
+    assert has_flag(w, "iss")
+}
+
+test "blood-bundle: package.blood field parsing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        let text = "Package {\n    name: \"demo\"\n    version: \"1.2.3\"\n    entry: \"demo.main\"\n}\n"
+        std.sys.write_text("/p/package.blood", text)?
+        if package_field("/p", "name") is .Some(v) { assert v == "demo" } else { assert false }
+        if package_field("/p", "entry") is .Some(v) { assert v == "demo.main" } else { assert false }
+        if package_field("/p", "version") is .Some(v) { assert v == "1.2.3" } else { assert false }
+    }
+}
+
+test "blood-bundle: loads bundle.toml and package defaults" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    entry: \"demo.main\"\n}\n")?
+        let toml_text = "[app]\nid = \"com.example.demo\"\nname = \"Demo\"\nversion = \"2.0.0\"\n\n[macos]\nsigning = \"adhoc\"\nnotarize = false\n\n[linux]\ncategories = [\"Development\", \"Utility\"]\n\n[windows]\nproduct = \"Demo Win\"\n"
+        std.sys.write_text("/app/bundle.toml", toml_text)?
+        let cfg = load_config("/app/bundle.toml")?
+        assert cfg.id == "com.example.demo"
+        assert cfg.name == "Demo"
+        assert cfg.version == "2.0.0"
+        assert cfg.entry == "demo.main"
+        assert cfg.binary == "demo"
+        assert cfg.signing == "adhoc"
+        assert cfg.linux_categories.len() == 2u64
+        assert cfg.windows_product == "Demo Win"
+    }
+}
+
+test "blood-bundle: config rejects bad bundle ids" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/package.blood", "Package {\n    name: \"demo\"\n    entry: \"demo.main\"\n}\n")?
+        std.sys.write_text("/app/bundle.toml", "[app]\nid = \"bad id!\"\nname = \"Demo\"\n")?
+        let failed = false
+        try { let _ = load_config("/app/bundle.toml")? } catch {
+            Fault.Config { .. } => { failed = true }
+            Fault.Usage { .. } => { failed = true }
+            Fault.Io { .. } => { failed = true }
+            Fault.Command { .. } => { failed = true }
+        }
+        assert failed
+    }
+}

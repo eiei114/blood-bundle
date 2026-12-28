@@ -1,0 +1,21 @@
+[app]
+id = "com.example.counter"
+name = "Counter"
+version = "0.1.0"
+entry = "counter.main"
+icon = "assets/icon.png"
+
+[macos]
+minimum_version = "15.0"
+signing = "auto"
+notarize = false
+
+[linux]
+categories = ["Utility"]
+maintainer = "Example <example@example.com>"
+description = "A tiny Blood UI counter bundled with blood-bundle"
+
+[windows]
+product = "Counter"
+company = "Example"
+description = "A tiny Blood UI counter bundled with blood-bundle"

@@ -1,0 +1,12 @@
+/// `blood-bundle`: package Blood desktop apps into `.app`, `.dmg`, AppImage,
+/// `.deb`, Windows portable bundles, and installer scripts.
+Package {
+    name: "blood_bundle"
+    version: "0.1.0"
+    entry: "blood_bundle.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+    ]
+}

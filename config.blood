@@ -1,0 +1,225 @@
+/// Loading and validating `bundle.toml` and the surrounding Blood package.
+namespace blood_bundle
+
+pub struct AppConfig {
+    pub project_root: str
+    pub config_path: str
+    pub id: str
+    pub name: str
+    pub version: str
+    pub entry: str
+    pub binary: str
+    pub icon: str
+    pub resources: Vec<str>
+    pub category: str
+    pub copyright: str
+    pub macos_min: str
+    pub url_schemes: Vec<str>
+    pub file_extensions: Vec<str>
+    pub signing: str
+    pub identity: str
+    pub entitlements: str
+    pub notarize: bool
+    pub notary_profile: str
+    pub linux_categories: Vec<str>
+    pub linux_libs: Vec<str>
+    pub linux_maintainer: str
+    pub linux_description: str
+    pub windows_product: str
+    pub windows_company: str
+    pub windows_description: str
+}
+
+priv fn opt_str(table: Option<toml.Value>, key: str, fallback: str) -> str {
+    if table is .Some(v) { v.get_str(key) ?? fallback } else { fallback }
+}
+
+priv fn opt_bool(table: Option<toml.Value>, key: str, fallback: bool) -> bool {
+    if table is .Some(v) { v.get_bool(key) ?? fallback } else { fallback }
+}
+
+priv fn value_str_list(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_array(key) is .Some(items) {
+        for item in items {
+            if item is .Str { v: s } { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn opt_str_list(table: Option<toml.Value>, key: str) -> Vec<str> {
+    if table is .Some(v) { value_str_list(v, key) } else { [] }
+}
+
+pub fn package_field(root: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(root, "package.blood")
+    let text = read_text_file(path)?
+    let needle = "${key}:"
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with(needle) {
+            let parts = t.split("\"")
+            if parts.len() >= 2u64 { return .Some(parts[1].clone()) }
+        }
+    }
+    .None
+}
+
+fn valid_bundle_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for c in id.chars() {
+        if c >= 97u32 && c <= 122u32 { continue }
+        if c >= 65u32 && c <= 90u32 { continue }
+        if c >= 48u32 && c <= 57u32 { continue }
+        if c == 46u32 || c == 45u32 { continue }
+        return false
+    }
+    true
+}
+
+fn valid_scheme(scheme: str) -> bool {
+    if scheme.is_empty() { return false }
+    let i: u64 = 0
+    for c in scheme.chars() {
+        if i == 0u64 {
+            if !(c >= 97u32 && c <= 122u32) && !(c >= 65u32 && c <= 90u32) { return false }
+        } else {
+            if c >= 97u32 && c <= 122u32 { i += 1u64; continue }
+            if c >= 65u32 && c <= 90u32 { i += 1u64; continue }
+            if c >= 48u32 && c <= 57u32 { i += 1u64; continue }
+            if c == 43u32 || c == 45u32 || c == 46u32 { i += 1u64; continue }
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn load_config(config_path: str) -> AppConfig needs { std.sys.Fs } fails { Fault } {
+    let resolved = try { std.sys.Fs.resolve(config_path)? } catch {
+        std.sys.IoError { .. } => fail Fault.Config("cannot resolve config file: ${config_path}")
+    }
+    let text = match read_text_file(resolved) {
+        .Some(t) => t,
+        .None => fail Fault.Config("cannot read config file: ${resolved}"),
+    }
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Fault.Config("${config_path}:${line}:${col}: ${msg}"),
+    }
+    let app = match doc.get_table("app") {
+        .Some(v) => v,
+        .None => fail Fault.Config("${config_path}: missing [app] table"),
+    }
+    let root = std.path.parent(resolved) ?? "."
+
+    let id = match app.get_str("id") {
+        .Some(v) => v,
+        .None => fail Fault.Config("${config_path}: missing [app].id"),
+    }
+    let name = match app.get_str("name") {
+        .Some(v) => v,
+        .None => fail Fault.Config("${config_path}: missing [app].name"),
+    }
+    if !valid_bundle_id(id) {
+        fail Fault.Config("${config_path}: invalid [app].id '${id}' (use letters, digits, dots, hyphens)")
+    }
+    let version = match app.get_str("version") {
+        .Some(v) => v,
+        .None => package_field(root, "version") ?? "0.1.0",
+    }
+    let entry = match app.get_str("entry") {
+        .Some(v) => v,
+        .None => match package_field(root, "entry") {
+            .Some(v) => v,
+            .None => fail Fault.Config("${config_path}: missing [app].entry (and package.blood has no entry)"),
+        },
+    }
+    let package_name = package_field(root, "name") ?? ""
+    let binary = match app.get_str("binary") {
+        .Some(v) => v,
+        .None => if package_name.len() > 0 { package_name } else { sanitize_binary_name(name) },
+    }
+    if !shell_safe_word(binary) {
+        fail Fault.Config("${config_path}: binary name '${binary}' must contain only letters, digits, '.', '_' or '-'")
+    }
+    let icon = app.get_str("icon") ?? ""
+    let resources = value_str_list(app, "resources")
+    let category = app.get_str("category") ?? "public.app-category.utilities"
+    let copyright = app.get_str("copyright") ?? ""
+
+    let macos = doc.get_table("macos")
+    let macos_min = opt_str(macos, "minimum_version", "15.0")
+    let url_schemes = opt_str_list(macos, "url_schemes")
+    for scheme in url_schemes {
+        if !valid_scheme(scheme) {
+            fail Fault.Config("${config_path}: invalid URL scheme '${scheme}'")
+        }
+    }
+    let file_extensions = opt_str_list(macos, "file_extensions")
+    let signing = opt_str(macos, "signing", "auto")
+    if signing != "auto" && signing != "adhoc" && signing != "identity" && signing != "none" {
+        fail Fault.Config("${config_path}: [macos].signing must be auto, adhoc, identity, or none")
+    }
+    let identity = opt_str(macos, "identity", "")
+    let entitlements = opt_str(macos, "entitlements", "")
+    let notarize = opt_bool(macos, "notarize", false)
+    let notary_profile = opt_str(macos, "notary_profile", "")
+
+    let linux = doc.get_table("linux")
+    let linux_categories = opt_str_list(linux, "categories")
+    if linux_categories.len() == 0u64 { linux_categories.push("Utility") }
+    let linux_libs = opt_str_list(linux, "libs")
+    let linux_maintainer = opt_str(linux, "maintainer", "Unknown <unknown@example.com>")
+    let linux_description = opt_str(linux, "description", "")
+
+    let windows = doc.get_table("windows")
+    let windows_product = opt_str(windows, "product", name)
+    let windows_company = opt_str(windows, "company", "")
+    let windows_description = opt_str(windows, "description", "")
+
+    if icon.len() > 0u64 && !file_exists(std.path.join(root, icon)) {
+        fail Fault.Config("${config_path}: icon file not found: ${icon}")
+    }
+    for res in resources {
+        if !file_exists(std.path.join(root, res)) {
+            fail Fault.Config("${config_path}: resource path not found: ${res}")
+        }
+    }
+    if entitlements.len() > 0u64 && !file_exists(std.path.join(root, entitlements)) {
+        fail Fault.Config("${config_path}: entitlements file not found: ${entitlements}")
+    }
+
+    AppConfig {
+        project_root: root
+        config_path: resolved
+        id
+        name
+        version
+        entry
+        binary
+        icon
+        resources
+        category
+        copyright
+        macos_min
+        url_schemes
+        file_extensions
+        signing
+        identity
+        entitlements
+        notarize
+        notary_profile
+        linux_categories
+        linux_libs
+        linux_maintainer
+        linux_description
+        windows_product
+        windows_company
+        windows_description
+    }
+}
+
+pub fn project_path(cfg: AppConfig, relative: str) -> str {
+    if relative.len() == 0u64 { cfg.project_root.clone() } else { std.path.join(cfg.project_root, relative) }
+}

@@ -1,0 +1,15 @@
+.blood/
+.toolchain/
+dist/
+target/
+.DS_Store
+*.db
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blood_bundle
+/blood-bundle
