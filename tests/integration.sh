@@ -59,6 +59,10 @@ LINUX_OUT="$TMP/linux"
 "$BIN" verify "$LINUX_OUT/hello_0.1.0_amd64.deb" >/dev/null
 grep -q "Exec=hello" "$LINUX_OUT/Hello-0.1.0-linux-x64.AppDir/com.example.hello.desktop"
 grep -q "HERE=" "$LINUX_OUT/Hello-0.1.0-linux-x64.AppDir/AppRun"
+if command -v appimagetool >/dev/null 2>&1; then
+  "$BIN" build --config examples/hello/bundle.toml --target linux-x64 --binary "$TMP/hello-bin" --out "$LINUX_OUT" --format appimage >/dev/null
+  "$BIN" verify "$LINUX_OUT/Hello-0.1.0-linux-x64.AppImage" >/dev/null
+fi
 
 WIN_OUT="$TMP/windows"
 "$BIN" build --config examples/hello/bundle.toml --target windows-x64 --binary "$TMP/hello-bin" --out "$WIN_OUT" --format dir,zip,iss >/dev/null
