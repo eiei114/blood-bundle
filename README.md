@@ -1,5 +1,7 @@
 # blood-bundle
 
+[![ci](https://github.com/eiei114/blood-bundle/actions/workflows/ci.yml/badge.svg)](https://github.com/eiei114/blood-bundle/actions/workflows/ci.yml)
+
 Package [Blood](https://github.com/anomalyco/blood) desktop apps into ready-to-ship bundles.
 
 `blood-bundle` is a manifest-driven app bundler written in Blood. It runs `blood build` (or packages a binary you already built), creates platform bundles, generates icons and metadata, signs and notarizes on macOS, and verifies the result.
