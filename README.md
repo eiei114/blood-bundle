@@ -1,5 +1,7 @@
 # blood-bundle
 
+[![BloodPkg](https://bloodpkg.org/badge/eiei114/blood-bundle.svg)](https://bloodpkg.org/pkg/eiei114/blood-bundle/)
+
 [![ci](https://github.com/eiei114/blood-bundle/actions/workflows/ci.yml/badge.svg)](https://github.com/eiei114/blood-bundle/actions/workflows/ci.yml)
 
 Package [Blood](https://github.com/anomalyco/blood) desktop apps into ready-to-ship bundles.
