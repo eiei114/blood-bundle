@@ -245,3 +245,7 @@ BLOOD=/path/to/blood bash tests/integration.sh
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Complementary CLI verification
+
+Pair this bundler with [BloodVessel](https://github.com/z99wE/BloodVessel) for artifact integrity: bundle with the desktop/CLI workflow here, then `bloodvessel verify bundle.tar.gz sha256:… <size>` before distribution (npm: `bloodvessel`).
